@@ -11,6 +11,6 @@
   },
   "scripts": {
     "build": "tsc -p tsconfig.json",
-    "test": "npm run build && node --test test/*.test.mjs"
+    "test": "npm run build && tsc --noEmit --strict --module NodeNext test/first-turn.ts && node --test test/*.test.mjs"
   }
 }
