@@ -10,3 +10,12 @@ The board contains exactly one start cell. All other cells are empty. Each cell 
 
 Round one begins with the first player in the list. That player receives the first opportunity
 to roll the dice. Opening the match consumes no rolls.
+
+## Rolling the dice
+
+Only the player whose turn it is can roll. The engine rolls two six-sided dice and moves
+that player's token forward by their sum, wrapping from the last cell to the first.
+Crossing or landing on the start cell leaves balances unchanged.
+
+Each player rolls once per turn, including on doubles. The next player in seating order
+then takes the turn. A new round starts when the turn returns to the first seat.

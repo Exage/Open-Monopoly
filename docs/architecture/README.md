@@ -34,8 +34,17 @@ the result contains only `ok: false` and a `RuleError`.
 players, turn, pending decision and random generator state. `turn.ownerId` identifies the player
 whose turn it is. `decision.actorId` identifies the player who can respond.
 
-The [first-turn example](../../packages/game-engine/test/first-turn.ts) creates a match and
-uses the returned decision ID and revision to prepare the first player's `roll` input.
+### Executing a command
+
+The [first-turn example](../../packages/game-engine/test/first-turn.ts) uses `createGame` and
+`execute` from `@open-monopoly/game-engine`. Call `execute(mode, state, input, nowMs)` with
+the current snapshot and the same mode ID and rules version. The player input carries the
+actor ID, expected revision, decision ID and action. The engine supplies the dice.
+
+On success, use the returned snapshot for the next command. A roll advances the revision
+once and emits `dice-rolled`, `moved` and `turn-started` in order. The snapshot already
+includes all three effects. A rejected command returns only an error and leaves the original
+snapshot and dice sequence unchanged.
 
 ### Deterministic rolls
 
@@ -44,6 +53,6 @@ the current counter in `GameState.randomState`. Each draw adds `0x9e3779b9` modu
 mixes the counter with MurmurHash3's `fmix32`. Rejection sampling gives each die face the same
 number of possible input values.
 
-`rollDice` returns two six-sided dice and the next counter. Only an accepted transition should
-save that counter. Restoring the saved counter reproduces the next roll without replaying the
-match. The counter stays private to the engine.
+The internal `rollDice` function returns two six-sided dice and the next counter. An accepted
+roll saves that counter in the new snapshot. Restoring the saved counter reproduces the next
+roll without replaying the match. The counter stays out of public events.

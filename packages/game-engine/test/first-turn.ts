@@ -1,5 +1,13 @@
-import { createGame } from '@open-monopoly/game-engine'
-import type { Action, Input, Mode, Preset, Result, Setup } from '@open-monopoly/game-engine'
+import { createGame, execute } from '@open-monopoly/game-engine'
+import type {
+  Action,
+  GameState,
+  Input,
+  Mode,
+  Preset,
+  Result,
+  Setup,
+} from '@open-monopoly/game-engine'
 
 export const mode = { id: 'test', version: 1 } satisfies Mode
 const preset = {
@@ -24,15 +32,22 @@ if (!opened.ok) {
 type JsonValue =
   null | boolean | number | string | readonly JsonValue[] | { [key: string]: JsonValue }
 
-const state = opened.state satisfies JsonValue
+export function rollInput(state: GameState): Input {
+  return {
+    kind: 'player',
+    actorId: state.decision.actorId,
+    expectedRevision: state.revision,
+    decisionId: state.decision.id,
+    action: { type: 'roll' },
+  }
+}
 
-export const roll = {
-  kind: 'player',
-  actorId: state.decision.actorId,
-  expectedRevision: state.revision,
-  decisionId: state.decision.id,
-  action: { type: 'roll' },
-} satisfies Input
+const state = opened.state satisfies JsonValue
+export const roll = rollInput(state)
+export const rolled = execute(mode, state, roll, 2000)
+if (!rolled.ok) {
+  throw new Error(rolled.error.code)
+}
 
 // @ts-expect-error Only the engine supplies the dice.
 export const forcedRoll: Action = { type: 'roll', dice: [6, 6] }

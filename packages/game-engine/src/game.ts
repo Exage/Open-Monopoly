@@ -1,4 +1,4 @@
-import { isValidRandomState } from './random.js'
+import { isValidRandomState, rollDice } from './random.js'
 
 export type PlayerId = string
 export type CellId = string
@@ -90,7 +90,9 @@ type ConfigField = keyof Setup | keyof GameConfig | 'nowMs' | 'overrides'
 
 export type RuleError =
   | { readonly code: 'invalid-config'; readonly field: ConfigField }
+  | { readonly code: 'invalid-state' }
   | { readonly code: 'wrong-mode' }
+  | { readonly code: 'finished' }
   | { readonly code: 'stale-revision' }
   | { readonly code: 'stale-decision' }
   | { readonly code: 'wrong-actor' }
@@ -102,6 +104,10 @@ export type Result =
 
 function invalidConfig(field: ConfigField): Result {
   return { ok: false, error: { code: 'invalid-config', field } }
+}
+
+function isValidTime(nowMs: number): boolean {
+  return Number.isSafeInteger(nowMs) && nowMs >= 0
 }
 
 function isValidId(id: string): boolean {
@@ -119,11 +125,29 @@ function hasUniqueIds(ids: readonly string[]): boolean {
   return true
 }
 
+function startTurn(
+  state: Omit<GameState, 'turn' | 'decision'>,
+  seat: number,
+  events: readonly GameEvent[] = []
+): Result {
+  const ownerId = state.players[seat].id
+  const turnNumber = (state.round - 1) * state.players.length + seat + 1
+  return {
+    ok: true,
+    state: {
+      ...state,
+      turn: { ownerId },
+      decision: { id: `decision-${turnNumber}`, type: 'roll', actorId: ownerId, deadlineMs: null },
+    },
+    events: [...events, { type: 'turn-started', playerId: ownerId, round: state.round }],
+  }
+}
+
 export function createGame(mode: Mode, setup: Setup, nowMs: number): Result {
   if (!isValidId(mode?.id) || !Number.isSafeInteger(mode.version) || mode.version < 0) {
     return { ok: false, error: { code: 'wrong-mode' } }
   }
-  if (!Number.isSafeInteger(nowMs) || nowMs < 0) {
+  if (!isValidTime(nowMs)) {
     return invalidConfig('nowMs')
   }
   if (!isValidId(setup?.matchId)) {
@@ -160,29 +184,91 @@ export function createGame(mode: Mode, setup: Setup, nowMs: number): Result {
     return invalidConfig('board')
   }
 
-  const ownerId = playerIds[0]
-  const state: GameState = {
-    matchId,
-    revision: 0,
-    modeId: mode.id,
-    modeVersion: mode.version,
-    config: { startingCash, board: board.map(({ id, type }) => ({ id, type })) },
-    players: playerIds.map((id) => ({
-      id,
-      status: 'active',
-      cash: startingCash,
-      position: starts[0].id,
-    })),
-    round: 1,
-    turn: { ownerId },
-    decision: { id: 'decision-1', type: 'roll', actorId: ownerId, deadlineMs: null },
-    randomState: seed,
-    status: 'playing',
+  return startTurn(
+    {
+      matchId,
+      revision: 0,
+      modeId: mode.id,
+      modeVersion: mode.version,
+      config: { startingCash, board: board.map(({ id, type }) => ({ id, type })) },
+      players: playerIds.map((id) => ({
+        id,
+        status: 'active',
+        cash: startingCash,
+        position: starts[0].id,
+      })),
+      round: 1,
+      randomState: seed,
+      status: 'playing',
+    },
+    0
+  )
+}
+
+export function execute(mode: Mode, state: GameState, input: Input, nowMs: number): Result {
+  if (mode?.id !== state.modeId || mode.version !== state.modeVersion) {
+    return { ok: false, error: { code: 'wrong-mode' } }
+  }
+  if (state.status !== 'playing') {
+    return { ok: false, error: { code: 'finished' } }
+  }
+  if (input?.kind !== 'player') {
+    return { ok: false, error: { code: 'illegal-action' } }
+  }
+  if (input.expectedRevision !== state.revision) {
+    return { ok: false, error: { code: 'stale-revision' } }
+  }
+  if (!state.decision || input.decisionId !== state.decision.id) {
+    return { ok: false, error: { code: 'stale-decision' } }
+  }
+  const { actorId, action } = input
+  const seat = state.players.findIndex((player) => player.id === actorId)
+  const player = state.players[seat]
+  if (
+    actorId !== state.decision.actorId ||
+    actorId !== state.turn.ownerId ||
+    player?.status !== 'active'
+  ) {
+    return { ok: false, error: { code: 'wrong-actor' } }
+  }
+  if (!isValidTime(nowMs)) {
+    return invalidConfig('nowMs')
+  }
+  if (
+    state.decision.type !== 'roll' ||
+    action?.type !== 'roll' ||
+    Object.keys(action).length !== 1
+  ) {
+    return { ok: false, error: { code: 'illegal-action' } }
   }
 
-  return {
-    ok: true,
-    state,
-    events: [{ type: 'turn-started', playerId: ownerId, round: state.round }],
+  const { board } = state.config
+  const fromIndex = board.findIndex((cell) => cell.id === player.position)
+  const revision = state.revision + 1
+  if (
+    fromIndex === -1 ||
+    !isValidRandomState(state.randomState) ||
+    !Number.isSafeInteger(revision)
+  ) {
+    return { ok: false, error: { code: 'invalid-state' } }
   }
+
+  const { dice, randomState } = rollDice(state.randomState)
+  const to = board[(fromIndex + dice[0] + dice[1]) % board.length].id
+  const nextSeat = (seat + 1) % state.players.length
+  const next = structuredClone(state)
+  return startTurn(
+    {
+      ...next,
+      players: next.players.with(seat, { ...player, position: to }),
+      round: state.round + (nextSeat === 0 ? 1 : 0),
+      revision,
+      randomState,
+    },
+    nextSeat,
+    [
+      { type: 'dice-rolled', playerId: actorId, dice },
+      { type: 'moved', playerId: actorId, from: player.position, to },
+    ]
+  )
 }

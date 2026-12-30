@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { createGame } from '@open-monopoly/game-engine'
-import { mode, opened, roll, setup } from './first-turn.ts'
+import { createGame, execute } from '@open-monopoly/game-engine'
+import { forcedRoll, mode, opened, roll, rolled, rollInput, setup } from './first-turn.ts'
 
 test('the engine loads independently and exposes only its package root', async () => {
   await assert.doesNotReject(import('@open-monopoly/game-engine'))
@@ -116,5 +116,100 @@ test('fixed presets require valid cash and a supported board with exactly one st
     [start, { ...empty, type: 'unknown' }],
   ]) {
     assertInvalid('board', { preset: { ...preset, config: { ...preset.config, board } } })
+  }
+})
+
+test('one roll moves only the actor and hands off in one revision', () => {
+  const { state, events } = rolled
+  assert.deepEqual(events, [
+    { type: 'dice-rolled', playerId: 'A', dice: [1, 5] },
+    { type: 'moved', playerId: 'A', from: 'start', to: 'park' },
+    { type: 'turn-started', playerId: 'B', round: 1 },
+  ])
+  assert.equal(state.revision, 1)
+  assert.equal(state.round, 1)
+  assert.equal(state.randomState, 1013904284)
+  assert.deepEqual(state.players, [
+    { ...opened.state.players[0], position: 'park' },
+    opened.state.players[1],
+  ])
+  assert.equal(state.turn.ownerId, 'B')
+  assert.notEqual(state.decision.id, roll.decisionId)
+  assert.equal(state.decision.type, 'roll')
+  assert.equal(state.decision.actorId, 'B')
+  assert.equal(state.decision.deadlineMs, null)
+
+  const original = createGame(mode, setup, 1000)
+  assert.deepEqual(opened, original)
+  assert.deepEqual(execute(mode, original.state, roll, 2000), rolled)
+  assert.deepEqual(original, opened)
+})
+
+test('interleaved matches resume from JSON and wrap to the first seat in round two', () => {
+  const other = createGame(mode, { ...setup, matchId: 'match-2', seed: 0 }, 1000)
+  const otherRoll = execute(mode, other.state, rollInput(other.state), 2000)
+  const secondRoll = rollInput(rolled.state)
+  const restored = JSON.parse(JSON.stringify(rolled.state))
+  const result = execute(mode, restored, secondRoll, 3000)
+  assert.equal(result.ok, true)
+  assert.deepEqual(result.events[0].dice, [6, 6])
+  assert.equal(result.state.revision, 2)
+  assert.equal(result.state.round, 2)
+  assert.equal(result.state.turn.ownerId, 'A')
+  assert.equal(result.state.decision.actorId, 'A')
+  assert.notEqual(result.state.decision.id, roll.decisionId)
+  assert.notEqual(result.state.decision.id, secondRoll.decisionId)
+
+  const otherResult = execute(mode, otherRoll.state, rollInput(otherRoll.state), 3000)
+  assert.deepEqual(otherResult.events[0].dice, [5, 2])
+  assert.deepEqual(execute(mode, rolled.state, secondRoll, 3000), result)
+})
+
+test('rejected commands leave the pending roll and dice sequence intact', () => {
+  const { state } = opened
+  for (const [error, input, rules = mode, nowMs = 2000] of [
+    [{ code: 'wrong-mode' }, roll, { ...mode, id: 'other' }],
+    [{ code: 'wrong-mode' }, roll, { ...mode, version: mode.version + 1 }],
+    [{ code: 'stale-revision' }, { ...roll, expectedRevision: state.revision + 1 }],
+    [{ code: 'stale-decision' }, { ...roll, decisionId: 'old' }],
+    [{ code: 'wrong-actor' }, { ...roll, actorId: 'B' }],
+    [{ code: 'wrong-actor' }, { ...roll, actorId: 'unknown' }],
+    [{ code: 'illegal-action' }, { ...roll, kind: 'expire' }],
+    [{ code: 'illegal-action' }, { ...roll, action: null }],
+    [{ code: 'illegal-action' }, { ...roll, action: { type: 'unknown' } }],
+    [{ code: 'illegal-action' }, { ...roll, action: forcedRoll }],
+    [{ code: 'invalid-config', field: 'nowMs' }, roll, mode, -1],
+  ]) {
+    const before = JSON.parse(JSON.stringify({ state, input }))
+    assert.deepEqual(execute(rules, state, input, nowMs), { ok: false, error })
+    assert.deepEqual({ state, input }, before)
+  }
+  assert.deepEqual(execute(mode, state, roll, 2000), rolled)
+})
+
+test('retrying a committed roll cannot advance the next turn', () => {
+  const before = JSON.parse(JSON.stringify(rolled.state))
+  assert.deepEqual(execute(mode, rolled.state, roll, 3000), {
+    ok: false,
+    error: { code: 'stale-revision' },
+  })
+  assert.deepEqual(rolled.state, before)
+})
+
+test('a roll requires an open decision and a usable snapshot', () => {
+  const { state } = opened
+  for (const [changes, code] of [
+    [{ status: 'finished', decision: null }, 'finished'],
+    [{ decision: null }, 'stale-decision'],
+    [{ randomState: -1 }, 'invalid-state'],
+    [{ revision: Number.MAX_SAFE_INTEGER }, 'invalid-state'],
+    [
+      { players: [{ ...state.players[0], position: 'missing' }, state.players[1]] },
+      'invalid-state',
+    ],
+  ]) {
+    const snapshot = { ...state, ...changes }
+    const input = { ...roll, expectedRevision: snapshot.revision }
+    assert.deepEqual(execute(mode, snapshot, input, 2000), { ok: false, error: { code } })
   }
 })

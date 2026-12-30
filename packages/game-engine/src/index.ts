@@ -1,4 +1,4 @@
-export { createGame } from './game.js'
+export { createGame, execute } from './game.js'
 export type {
   Action,
   Cell,
