@@ -45,8 +45,8 @@ test('creation seats players at the configured start and offers the first seat a
   assert.equal(state.randomState, 0)
   assert.deepEqual(state.config, config)
   assert.deepEqual(state.players, [
-    { id: 'B', status: 'active', cash: 75, position: 'home' },
-    { id: 'A', status: 'active', cash: 75, position: 'home' },
+    { id: 'B', status: 'active', cash: 75, position: 'home', skipNextTurn: false },
+    { id: 'A', status: 'active', cash: 75, position: 'home', skipNextTurn: false },
   ])
   assert.equal(state.turn.ownerId, 'B')
   assert.match(state.decision.id, /\S/)
@@ -73,6 +73,9 @@ test('creation requires a valid mode identity and rules version', () => {
   for (const invalid of [
     { ...mode, id: ' ' },
     { ...mode, version: 1.5 },
+    { ...mode, rollDirection: 'direct' },
+    { ...mode, onDouble: true },
+    { ...mode, onDouble: null },
   ]) {
     assert.deepEqual(createGame(invalid, setup, 1000), { ok: false, error: { code: 'wrong-mode' } })
   }
@@ -102,10 +105,12 @@ test('fixed presets require valid cash and a supported board with exactly one st
   const { preset } = setup
   assertInvalid('preset', { preset: { ...preset, editable: ['startingCash'] } })
   assertInvalid('overrides', { overrides: { startingCash: 200 } })
-  for (const startingCash of [-1, 0.5, Number.MAX_SAFE_INTEGER + 1]) {
-    assertInvalid('startingCash', {
-      preset: { ...preset, config: { ...preset.config, startingCash } },
-    })
+  for (const field of ['startingCash', 'lapIncome']) {
+    for (const amount of [-1, 0.5, Number.MAX_SAFE_INTEGER + 1, '10', null]) {
+      assertInvalid(field, {
+        preset: { ...preset, config: { ...preset.config, [field]: amount } },
+      })
+    }
   }
   const [start, empty] = preset.config.board
   for (const board of [
@@ -123,7 +128,14 @@ test('one roll moves only the actor and hands off in one revision', () => {
   const { state, events } = rolled
   assert.deepEqual(events, [
     { type: 'dice-rolled', playerId: 'A', dice: [1, 5] },
-    { type: 'moved', playerId: 'A', from: 'start', to: 'park' },
+    {
+      type: 'moved',
+      playerId: 'A',
+      direction: 'forward',
+      from: 'start',
+      passed: ['square', 'park', 'bridge', 'start', 'square'],
+      to: 'park',
+    },
     { type: 'turn-started', playerId: 'B', round: 1 },
   ])
   assert.equal(state.revision, 1)
@@ -178,6 +190,10 @@ test('rejected commands leave the pending roll and dice sequence intact', () => 
     [{ code: 'illegal-action' }, { ...roll, action: null }],
     [{ code: 'illegal-action' }, { ...roll, action: { type: 'unknown' } }],
     [{ code: 'illegal-action' }, { ...roll, action: forcedRoll }],
+    [{ code: 'illegal-action' }, { ...roll, action: { type: 'roll', onDouble: 'bonus-roll' } }],
+    [{ code: 'illegal-action' }, { ...roll, action: { type: 'roll', direction: 'backward' } }],
+    [{ code: 'illegal-action' }, { ...roll, action: { type: 'roll', targetId: 'park' } }],
+    [{ code: 'illegal-action' }, { ...roll, action: { type: 'roll', lapIncome: 999 } }],
     [{ code: 'invalid-config', field: 'nowMs' }, roll, mode, -1],
   ]) {
     const before = JSON.parse(JSON.stringify({ state, input }))
@@ -203,6 +219,12 @@ test('a roll requires an open decision and a usable snapshot', () => {
     [{ decision: null }, 'stale-decision'],
     [{ randomState: -1 }, 'invalid-state'],
     [{ revision: Number.MAX_SAFE_INTEGER }, 'invalid-state'],
+    [{ round: 0 }, 'invalid-state'],
+    [{ turn: { ...state.turn, consecutiveDoubles: -1 } }, 'invalid-state'],
+    [{ decisionSequence: state.decisionSequence + 1 }, 'invalid-state'],
+    [{ players: [state.players[0], { ...state.players[1], status: 'away' }] }, 'invalid-state'],
+    [{ players: [state.players[0], { ...state.players[1], skipNextTurn: 1 }] }, 'invalid-state'],
+    [{ players: [{ ...state.players[0], status: 'eliminated' }, state.players[1]] }, 'wrong-actor'],
     [
       { players: [{ ...state.players[0], position: 'missing' }, state.players[1]] },
       'invalid-state',

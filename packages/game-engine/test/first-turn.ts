@@ -10,7 +10,11 @@ import type {
   Setup,
 } from '@open-monopoly/game-engine'
 
-export const mode = { id: 'test', version: 1 } satisfies Mode
+export const mode = {
+  id: 'test',
+  version: 1,
+  onDouble: () => ({ kind: 'end-turn' }),
+} satisfies Mode
 const preset = {
   config: {
     board: [
@@ -33,9 +37,12 @@ if (!opened.ok) {
 type JsonValue =
   null | boolean | number | string | readonly JsonValue[] | { [key: string]: JsonValue }
 
-export function rollInput(state: GameState): Input {
+export function rollInput(state: GameState, rules: Mode = mode): Input {
+  if (state.status !== 'playing') {
+    throw new Error('Expected a match in progress')
+  }
   const actorId = state.turn.ownerId
-  const view: PlayerView = getPlayerView(mode, state, actorId)
+  const view: PlayerView = getPlayerView(rules, state, actorId)
   const action = view.legalActions.find((action) => action.type === 'roll')
   if (!view.decision || !action) {
     throw new Error('Expected a roll for the current player')

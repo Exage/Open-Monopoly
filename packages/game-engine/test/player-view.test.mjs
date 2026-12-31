@@ -19,6 +19,9 @@ test('views expose only public fields and the actions of the viewer', () => {
       round: 1,
       board: state.config.board,
       players: state.players,
+      properties: {},
+      move: null,
+      bill: null,
       turn: state.turn,
       decision: state.decision,
       legalActions: viewer === 'A' ? [{ type: 'roll' }] : [],
@@ -47,7 +50,7 @@ test('the same eligibility checks govern the roll prompt and the submitted comma
     { decision: { ...state.decision, actorId: 'B' } },
     { players: [{ ...state.players[0], status: 'eliminated' }, state.players[1]] },
     { players: [{ ...state.players[0], position: 'missing' }, state.players[1]] },
-    { status: 'finished', decision: null },
+    { status: 'finished', turn: null, decision: null, result: { winnerId: 'B' } },
   ]) {
     const snapshot = { ...state, ...changes }
     assert.deepEqual(getPlayerView(mode, snapshot, 'A').legalActions, [])
