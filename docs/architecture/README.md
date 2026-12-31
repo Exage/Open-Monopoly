@@ -18,6 +18,10 @@ or the transport contracts.
 Import these packages by name from other workspaces. Their only public entry points are
 `@open-monopoly/game-engine` and `@open-monopoly/game-modes`.
 
+The [classic mode example](../../packages/game-modes/test/classic.test.mjs) imports
+`classicMode` and `classicPreset` from `@open-monopoly/game-modes`. It creates a match,
+reads the active player's view and submits a roll using only the public engine API.
+
 ### Creating a match
 
 Import `createGame` and its domain types from `@open-monopoly/game-engine`.
@@ -34,12 +38,25 @@ the result contains only `ok: false` and a `RuleError`.
 players, turn, pending decision and random generator state. `turn.ownerId` identifies the player
 whose turn it is. `decision.actorId` identifies the player who can respond.
 
+### Reading a player's view
+
+Call `getPlayerView(mode, state, viewer)` with a player ID or `null` for a spectator.
+The function returns a `PlayerView` with the match ID, revision, status, round, board,
+players, turn owner, public decision and viewer's `legalActions`. A spectator or unknown
+player ID receives the public information and an empty action list.
+
+The engine copies public fields into the view. Reading the view leaves the snapshot and
+dice sequence unchanged. Keep the full snapshot, including the random counter, on the server.
+If the mode ID or rules version differs from the snapshot, `getPlayerView` throws
+`Error('wrong-mode')` before returning any data.
+
 ### Executing a command
 
 The [first-turn example](../../packages/game-engine/test/first-turn.ts) uses `createGame` and
 `execute` from `@open-monopoly/game-engine`. Call `execute(mode, state, input, nowMs)` with
 the current snapshot and the same mode ID and rules version. The player input carries the
-actor ID, expected revision, decision ID and action. The engine supplies the dice.
+actor ID, expected revision, decision ID and action. The engine rechecks roll eligibility
+using the same rule as the view and supplies the dice.
 
 On success, use the returned snapshot for the next command. A roll advances the revision
 once and emits `dice-rolled`, `moved` and `turn-started` in order. The snapshot already

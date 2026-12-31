@@ -1,9 +1,10 @@
-import { createGame, execute } from '@open-monopoly/game-engine'
+import { createGame, execute, getPlayerView } from '@open-monopoly/game-engine'
 import type {
   Action,
   GameState,
   Input,
   Mode,
+  PlayerView,
   Preset,
   Result,
   Setup,
@@ -33,12 +34,18 @@ type JsonValue =
   null | boolean | number | string | readonly JsonValue[] | { [key: string]: JsonValue }
 
 export function rollInput(state: GameState): Input {
+  const actorId = state.turn.ownerId
+  const view: PlayerView = getPlayerView(mode, state, actorId)
+  const action = view.legalActions.find((action) => action.type === 'roll')
+  if (!view.decision || !action) {
+    throw new Error('Expected a roll for the current player')
+  }
   return {
     kind: 'player',
-    actorId: state.decision.actorId,
-    expectedRevision: state.revision,
-    decisionId: state.decision.id,
-    action: { type: 'roll' },
+    actorId,
+    expectedRevision: view.revision,
+    decisionId: view.decision.id,
+    action,
   }
 }
 

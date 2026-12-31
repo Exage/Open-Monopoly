@@ -64,6 +64,18 @@ export type GameState = {
 
 export type Action = { readonly type: 'roll' }
 
+export type PlayerView = {
+  readonly matchId: string
+  readonly revision: number
+  readonly status: GameState['status']
+  readonly round: number
+  readonly board: readonly Cell[]
+  readonly players: readonly Player[]
+  readonly turn: Turn
+  readonly decision: Decision | null
+  readonly legalActions: readonly Action[]
+}
+
 export type Input = {
   readonly kind: 'player'
   readonly actorId: PlayerId
@@ -205,8 +217,71 @@ export function createGame(mode: Mode, setup: Setup, nowMs: number): Result {
   )
 }
 
+function matchesMode(mode: Mode, state: GameState): boolean {
+  return mode?.id === state.modeId && mode.version === state.modeVersion
+}
+
+function checkRoll(
+  state: GameState,
+  actorId: PlayerId
+): { ok: true; seat: number; fromIndex: number } | { ok: false; error: RuleError } {
+  if (state.decision?.type !== 'roll') {
+    return { ok: false, error: { code: 'illegal-action' } }
+  }
+  const seat = state.players.findIndex((player) => player.id === actorId)
+  const player = state.players[seat]
+  if (
+    actorId !== state.decision.actorId ||
+    actorId !== state.turn.ownerId ||
+    player?.status !== 'active'
+  ) {
+    return { ok: false, error: { code: 'wrong-actor' } }
+  }
+
+  const fromIndex = state.config.board.findIndex((cell) => cell.id === player.position)
+  if (
+    fromIndex === -1 ||
+    !isValidRandomState(state.randomState) ||
+    !Number.isSafeInteger(state.revision + 1)
+  ) {
+    return { ok: false, error: { code: 'invalid-state' } }
+  }
+  return { ok: true, seat, fromIndex }
+}
+
+export function getPlayerView(mode: Mode, state: GameState, viewer: PlayerId | null): PlayerView {
+  if (!matchesMode(mode, state)) {
+    throw new Error('wrong-mode')
+  }
+  const { decision } = state
+  const canRoll = state.status === 'playing' && viewer !== null && checkRoll(state, viewer).ok
+  return {
+    matchId: state.matchId,
+    revision: state.revision,
+    status: state.status,
+    round: state.round,
+    board: state.config.board.map(({ id, type }) => ({ id, type })),
+    players: state.players.map(({ id, status, cash, position }) => ({
+      id,
+      status,
+      cash,
+      position,
+    })),
+    turn: { ownerId: state.turn.ownerId },
+    decision: decision
+      ? {
+          id: decision.id,
+          type: decision.type,
+          actorId: decision.actorId,
+          deadlineMs: decision.deadlineMs,
+        }
+      : null,
+    legalActions: canRoll ? [{ type: 'roll' }] : [],
+  }
+}
+
 export function execute(mode: Mode, state: GameState, input: Input, nowMs: number): Result {
-  if (mode?.id !== state.modeId || mode.version !== state.modeVersion) {
+  if (!matchesMode(mode, state)) {
     return { ok: false, error: { code: 'wrong-mode' } }
   }
   if (state.status !== 'playing') {
@@ -222,37 +297,20 @@ export function execute(mode: Mode, state: GameState, input: Input, nowMs: numbe
     return { ok: false, error: { code: 'stale-decision' } }
   }
   const { actorId, action } = input
-  const seat = state.players.findIndex((player) => player.id === actorId)
-  const player = state.players[seat]
-  if (
-    actorId !== state.decision.actorId ||
-    actorId !== state.turn.ownerId ||
-    player?.status !== 'active'
-  ) {
-    return { ok: false, error: { code: 'wrong-actor' } }
+  const roll = checkRoll(state, actorId)
+  if (!roll.ok) {
+    return roll
   }
   if (!isValidTime(nowMs)) {
     return invalidConfig('nowMs')
   }
-  if (
-    state.decision.type !== 'roll' ||
-    action?.type !== 'roll' ||
-    Object.keys(action).length !== 1
-  ) {
+  if (action?.type !== 'roll' || Object.keys(action).length !== 1) {
     return { ok: false, error: { code: 'illegal-action' } }
   }
 
+  const { seat, fromIndex } = roll
+  const player = state.players[seat]
   const { board } = state.config
-  const fromIndex = board.findIndex((cell) => cell.id === player.position)
-  const revision = state.revision + 1
-  if (
-    fromIndex === -1 ||
-    !isValidRandomState(state.randomState) ||
-    !Number.isSafeInteger(revision)
-  ) {
-    return { ok: false, error: { code: 'invalid-state' } }
-  }
-
   const { dice, randomState } = rollDice(state.randomState)
   const to = board[(fromIndex + dice[0] + dice[1]) % board.length].id
   const nextSeat = (seat + 1) % state.players.length
@@ -262,7 +320,7 @@ export function execute(mode: Mode, state: GameState, input: Input, nowMs: numbe
       ...next,
       players: next.players.with(seat, { ...player, position: to }),
       round: state.round + (nextSeat === 0 ? 1 : 0),
-      revision,
+      revision: state.revision + 1,
       randomState,
     },
     nextSeat,

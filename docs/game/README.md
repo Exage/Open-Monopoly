@@ -1,5 +1,13 @@
 # Game rules
 
+## Classic mode
+
+The initial `classicMode` uses rules version 1. Its fixed `classicPreset` gives each player
+100 units of cash. The four cells in order are `start`, `square`, `park` and `bridge`.
+
+All players and spectators can see the board, balances, positions and whose turn it is.
+Only the active player receives the roll action.
+
 ## Starting a match
 
 A match needs at least two players with distinct IDs. Their order in the player list determines

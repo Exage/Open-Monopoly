@@ -1,4 +1,4 @@
-export { createGame, execute } from './game.js'
+export { createGame, execute, getPlayerView } from './game.js'
 export type {
   Action,
   Cell,
@@ -11,6 +11,7 @@ export type {
   Mode,
   Player,
   PlayerId,
+  PlayerView,
   Preset,
   Result,
   RuleError,
