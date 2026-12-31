@@ -2,13 +2,16 @@ import type { Mode } from '@open-monopoly/game-engine'
 
 export const classicMode = {
   id: 'classic',
-  version: 4,
+  version: 5,
   rollDirection: 'forward',
   onProperty({ actorId, ownerId, rent }) {
     if (ownerId === null) {
       return 'purchase'
     }
     return ownerId === actorId || rent === 0 ? 'finish' : 'rent'
+  },
+  onTimeout(decisionType) {
+    return decisionType === 'purchase' ? 'decline' : 'eliminate'
   },
   canSurrender(decisionType) {
     return decisionType === 'roll' || decisionType === 'purchase' || decisionType === 'payment'

@@ -39,7 +39,7 @@ test('only A can roll and decline the first purchase before passing the turn to 
   const opened = createGame(classicMode, setup, 1000)
   assert.equal(opened.ok, true)
   assert.equal(opened.state.modeId, 'classic')
-  assert.equal(opened.state.modeVersion, 4)
+  assert.equal(opened.state.modeVersion, 5)
   const view = getPlayerView(classicMode, opened.state, 'A')
   assert.deepEqual(view.legalActions, rollActions)
   assert.deepEqual(getPlayerView(classicMode, opened.state, 'B').legalActions, [])
@@ -363,9 +363,9 @@ test('classic start rewards must be nonnegative safe integers', () => {
   }
 })
 
-test('classic version 4 refuses a version 3 snapshot', () => {
+test('classic version 5 refuses a version 4 snapshot', () => {
   const { state } = createGame(classicMode, setup, 1000)
-  const previous = { ...state, modeVersion: 3 }
+  const previous = { ...state, modeVersion: 4 }
   const input = playerInput(getPlayerView(classicMode, state, 'A'))
   assert.throws(() => getPlayerView(classicMode, previous, 'A'), /wrong-mode/)
   assert.deepEqual(execute(classicMode, previous, input, 2000), {

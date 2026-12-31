@@ -1,7 +1,9 @@
 import type { Cell, CellId } from './board.js'
 import type { DecisionData, GameEvent, Mode, PlayerId, PlayingState, RuleError } from './game.js'
+import { randomInt } from './random.js'
 
-export type Properties = Readonly<Record<CellId, { readonly ownerId: PlayerId | null }>>
+type Property = { readonly ownerId: PlayerId | null }
+export type Properties = Readonly<Record<CellId, Property>>
 
 export type PropertyContext = {
   readonly propertyId: CellId
@@ -63,6 +65,49 @@ function debit(cash: number, amount: number): number | null {
   return isValidAmount(cash) && isValidAmount(amount) && cash >= amount ? cash - amount : null
 }
 
+function assignProperty(
+  properties: Record<CellId, Property>,
+  propertyId: CellId,
+  ownerId: PlayerId
+): boolean {
+  if (properties[propertyId]?.ownerId !== null) {
+    return false
+  }
+  properties[propertyId] = { ownerId }
+  return true
+}
+
+export function dealProperties(
+  propertyIds: readonly CellId[],
+  playerIds: readonly PlayerId[],
+  countPerPlayer: number,
+  randomState: number
+): { properties: Properties; randomState: number } | null {
+  const properties = Object.fromEntries(propertyIds.map((id) => [id, { ownerId: null }]))
+  if (countPerPlayer === 0) {
+    return { properties, randomState }
+  }
+
+  const shuffled = [...propertyIds]
+  for (let i = shuffled.length - 1; i > 0; i--) {
+    const draw = randomInt(randomState, i + 1)
+    randomState = draw.randomState
+    const swap = shuffled[i]
+    shuffled[i] = shuffled[draw.value]
+    shuffled[draw.value] = swap
+  }
+
+  let index = 0
+  for (let round = 0; round < countPerPlayer; round++) {
+    for (const playerId of playerIds) {
+      if (!assignProperty(properties, shuffled[index++], playerId)) {
+        return null
+      }
+    }
+  }
+  return { properties, randomState }
+}
+
 export function propertyLanding(
   mode: Mode,
   state: PlayingState,
@@ -116,14 +161,15 @@ export function resolvePurchase(
     return state
   }
   const cash = debit(player.cash, price)
-  if (cash === null || state.properties[propertyId]?.ownerId !== null) {
+  const properties = { ...state.properties }
+  if (cash === null || !assignProperty(properties, propertyId, player.id)) {
     return null
   }
   events.push({ type: 'property-purchased', playerId: player.id, propertyId, price })
   return {
     ...state,
     players: state.players.with(seat, { ...player, cash }),
-    properties: { ...state.properties, [propertyId]: { ownerId: player.id } },
+    properties,
   }
 }
 

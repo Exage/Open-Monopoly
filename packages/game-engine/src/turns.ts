@@ -28,6 +28,7 @@ export function decisionId(sequence: number): string {
 
 export function openRoll(
   state: Omit<PlayingState, 'decision' | 'move' | 'bill'>,
+  nowMs: number,
   events: GameEvent[] = []
 ): Result {
   const { ownerId, consecutiveDoubles } = state.turn
@@ -36,17 +37,23 @@ export function openRoll(
   } else {
     events.push({ type: 'turn-started', playerId: ownerId, round: state.round })
   }
-  return openDecision({ ...state, move: null, bill: null }, { type: 'roll' }, events)
+  return openDecision({ ...state, move: null, bill: null }, { type: 'roll' }, nowMs, events)
 }
 
 export function openDecision(
   state: Omit<PlayingState, 'decision'>,
   data: DecisionData,
+  nowMs: number,
   events: GameEvent[]
 ): Result {
   const decisionSequence = state.decisionSequence + 1
   if (!Number.isSafeInteger(decisionSequence)) {
     return { ok: false, error: { code: 'invalid-state' } }
+  }
+  const durationMs = state.config.timers?.[data.type] ?? null
+  const deadlineMs = durationMs === null ? null : nowMs + durationMs
+  if (deadlineMs !== null && !Number.isSafeInteger(deadlineMs)) {
+    return { ok: false, error: { code: 'invalid-config', field: 'nowMs' } }
   }
   return {
     ok: true,
@@ -57,7 +64,7 @@ export function openDecision(
         ...data,
         id: decisionId(decisionSequence),
         actorId: state.turn.ownerId,
-        deadlineMs: null,
+        deadlineMs,
       },
     },
     events,
@@ -108,6 +115,7 @@ export function eliminatePlayer(
   mode: Mode,
   state: PlayingState,
   seat: number,
+  nowMs: number,
   events: GameEvent[]
 ): Result {
   const player = state.players[seat]
@@ -150,10 +158,15 @@ export function eliminatePlayer(
   if (active.length < 2) {
     return { ok: false, error: { code: 'wrong-mode' } }
   }
-  return nextTurn({ ...state, players, properties }, seat, events)
+  return nextTurn({ ...state, players, properties }, seat, nowMs, events)
 }
 
-export function nextTurn(state: PlayingState, seat: number, events: GameEvent[]): Result {
+export function nextTurn(
+  state: PlayingState,
+  seat: number,
+  nowMs: number,
+  events: GameEvent[]
+): Result {
   const players = [...state.players]
   let round = state.round
   // One pass consumes all pending skips. A second can reach the first active seat again.
@@ -175,7 +188,7 @@ export function nextTurn(state: PlayingState, seat: number, events: GameEvent[])
       continue
     }
     const turn = { ownerId: player.id, consecutiveDoubles: 0 }
-    return openRoll({ ...state, players, round, turn }, events)
+    return openRoll({ ...state, players, round, turn }, nowMs, events)
   }
   return { ok: false, error: { code: 'invalid-state' } }
 }

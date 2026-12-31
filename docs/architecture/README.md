@@ -26,11 +26,12 @@ the public engine API, including a JSON save and restore while rent is due.
 
 Import `createGame` and its domain types from `@open-monopoly/game-engine`.
 `createGame(mode, setup, nowMs)` accepts a rules ID and version through `Mode`. The caller
-supplies the match ID, ordered player IDs, seed and fixed preset through `Setup`. Pass the
-current time in whole milliseconds. The opening decision has no deadline.
+supplies the match ID, ordered player IDs, seed, trusted preset and optional room settings
+through `Setup`. Pass the current time in whole milliseconds. The opening decision uses the
+resolved roll duration.
 
-The engine validates the inputs and copies the board, starting cash and rewards into the match.
-Changing the original preset or player list later leaves this match unchanged. Success
+The engine resolves and copies the configuration before distributing any starting properties.
+Later edits to the preset, overrides or player list leave this match unchanged. Success
 returns the initial state at revision zero and a single `turn-started` event. On failure,
 the result contains only `ok: false` and a `RuleError`.
 
@@ -40,6 +41,51 @@ identifies the player whose turn it is. `turn.consecutiveDoubles` counts the dou
 current streak. `decision.actorId` identifies the player who can respond. The engine increments
 the private `decisionSequence` each time it opens a decision, including for a bonus roll.
 Clients must use the current decision ID from the view.
+
+### Choosing a preset and room settings
+
+The [classic presets](../../packages/game-modes/src/classic/preset.ts) use the same rules.
+Pass `classicPreset` without overrides for a fixed game. With `configurableClassicPreset`,
+the caller can supply a subset of the allowed settings.
+
+```ts
+import { createGame, type RoomSettings } from '@open-monopoly/game-engine'
+import { classicMode, configurableClassicPreset } from '@open-monopoly/game-modes'
+
+const overrides = {
+  boardId: 'harbor',
+  startingCash: 150,
+  startingOwnership: { kind: 'random-per-player', count: 2 },
+  timers: { roll: 30_000, purchase: null, payment: 60_000 },
+  propertyPrices: { park: 75 },
+  propertyRents: { park: 20 },
+} satisfies RoomSettings
+
+const opened = createGame(
+  classicMode,
+  {
+    matchId: 'harbor-1',
+    playerIds: ['A', 'B', 'C'],
+    seed: 42,
+    preset: configurableClassicPreset,
+    overrides,
+  },
+  1000
+)
+```
+
+`Preset.config` supplies the defaults. Each entry in `Preset.editable` names one allowed key.
+Numeric settings and per-property amounts have inclusive `min` and `max` bounds.
+`startingOwnership` uses `maxPerPlayer` to cap the number of free properties per seat.
+`boardId` selects a board and its groups from the preset's `options`. The room supplies only
+the ID. Price and rent changes target properties by ID on the selected board. Remaining
+properties keep their printed values. The saved config contains the resulting cells and groups.
+
+An empty `editable` list locks the entire preset. Unknown or locked settings return
+`invalid-config` with field `overrides`. An invalid value identifies the failing field.
+The engine also checks the player count against the resolved limits and verifies that the board
+has enough properties for the requested deal. The [preset tests](../../packages/game-modes/test/presets.test.mjs)
+exercise both presets through the public package exports.
 
 ### Configuring a board
 
@@ -67,7 +113,7 @@ at least one property. Each transfer must specify a boolean `resolveLanding` and
 another cell. `createGame` returns `invalid-config` with field `groups` for invalid group
 declarations or `board` for invalid cells and references.
 
-The engine reads `lapIncome` from the preset. The [classic start rule](../../packages/game-modes/src/classic/mode.ts)
+The engine reads `lapIncome` from the resolved configuration. The [classic start rule](../../packages/game-modes/src/classic/mode.ts)
 reads `landingReward` from the start cell's own `config`. Both values must be nonnegative
 safe integers. Omitting either amount or setting it to zero disables that reward.
 
@@ -75,8 +121,8 @@ Classic rules version 2 moved the former top-level `startLandingBonus` into the 
 as `config.landingReward`. Unsupported top-level settings cause `createGame` to return
 `invalid-config` with field `preset`. Version 3 adds bonus rolls and saves turn skips,
 the double streak and the decision counter. Version 4 adds property prices and rent, ownership,
-pending purchases and bills, and surrender. Earlier snapshots require the matching engine and
-rules version.
+pending purchases and bills, and surrender. Version 5 introduces timed decisions and the
+classic timeout rules. Earlier snapshots require the matching engine and rules version.
 
 ### Reading a player's view
 
@@ -106,10 +152,59 @@ event is `purchase-offered`, `bill-opened`, `bonus-roll-granted`, `turn-started`
 `game-finished`. The snapshot already includes all effects. A rejected command returns
 only an error and leaves the original snapshot and dice sequence unchanged.
 
+### Decision deadlines and recovery
+
+`GameConfig.timers` accepts `null` or a `DecisionTimers` object. Omit the setting or use
+`null` to disable all deadlines. An object supplies `roll`, `purchase` and `payment`, each
+with a positive whole number of milliseconds or `null`. If a preset allows timer changes,
+the room can replace the whole object or disable all three. Its `min` and `max` apply to
+each enabled duration.
+
+The host supplies `nowMs` to every transition. Opening a timed decision sets its
+`deadlineMs` to `nowMs + durationMs` once. The engine rejects unsafe integer sums.
+The host sends the current server time alongside the viewer's `PlayerView`, which
+includes the saved deadline. Reading the view never advances the game.
+
+After restoring a snapshot with the matching mode and version, use the saved decision.
+Skip scheduling when the decision or deadline is null. Otherwise schedule the remaining
+time or process an overdue decision immediately. For example, this call processes a
+timeout after a restart.
+
+```ts
+import { execute, type GameState } from '@open-monopoly/game-engine'
+import { classicMode } from '@open-monopoly/game-modes'
+
+function expireIfDue(state: GameState, nowMs: number) {
+  const decision = state.decision
+  if (!decision || decision.deadlineMs === null || nowMs < decision.deadlineMs) {
+    return
+  }
+  const input = {
+    kind: 'expire',
+    decisionId: decision.id,
+    deadlineMs: decision.deadlineMs,
+  } as const
+  return execute(classicMode, state, input, nowMs)
+}
+```
+
+Only the host can submit `expire`. A scheduled callback must keep the original ID and
+deadline and submit them against the latest committed state. A revision change alone
+does not invalidate a timeout. The engine returns `not-due` for an early signal and
+`stale-decision` for a disabled, superseded or completed decision. At or after the
+deadline a player command returns `expired`. Process the timeout before admitting more
+commands. Rejected inputs leave the snapshot unchanged and produce no events.
+
+A mode with any active timer must implement `onTimeout(decisionType)`. The engine checks
+the returned outcome and uses the regular purchase or elimination path. The
+[classic timeout tests](../../packages/game-modes/test/timeouts.test.mjs) cover the event
+order, settlement and the next decision after a restart.
+
 ### Resolving property landings
 
 Each property cell defines a nonnegative safe integer `price` and `rent`. The engine stores
-ownership once in `properties[cellId].ownerId`, initially `null`. On a resolved property
+ownership once in `properties[cellId].ownerId`. Unassigned properties have owner `null`.
+Starting grants and purchases share the same ownership check. On a resolved property
 landing, `mode.onProperty` receives the actor, owner and property IDs, price and rent.
 Omitting the callback leaves property landings without an effect.
 
@@ -219,12 +314,17 @@ player. The `game-finished` event identifies the winner. The snapshot and public
 have `status: 'finished'`, `result.winnerId` and null values for `turn` and `decision`.
 All viewers have an empty action list and further commands return `finished`.
 
-### Deterministic rolls
+### Deterministic deals and rolls
 
 Each match starts with an unsigned 32-bit seed (0 through 4,294,967,295). The engine keeps
 the current counter in `GameState.randomState`. Each draw adds `0x9e3779b9` modulo 2³² and
 mixes the counter with MurmurHash3's `fmix32`. Rejection sampling gives each die face the same
 number of possible input values.
+
+With `startingOwnership.kind` set to `random-per-player`, the engine shuffles the property IDs
+in board order once using Fisher–Yates. It deals from the front, one property per seat per
+pass, until each seat has `count` properties. The first dice roll uses the counter saved after
+the shuffle. Omitting `startingOwnership` or choosing `none` leaves the initial counter unchanged.
 
 The internal `rollDice` function returns two six-sided dice and the next counter. An accepted
 roll saves that counter in the new snapshot. Restoring the saved counter reproduces the next

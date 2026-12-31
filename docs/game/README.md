@@ -2,7 +2,7 @@
 
 ## Classic mode
 
-The current `classicMode` uses rules version 4. Its fixed `classicPreset` gives each player
+The current `classicMode` uses rules version 5. Its fixed `classicPreset` gives each player
 100 units of cash. The four cells in order are `start`, `square`, `park` and `bridge`.
 The park is the only property in the green group. It costs 60 units and charges 15 units
 in rent. The square and bridge are empty.
@@ -14,10 +14,49 @@ any pending purchase or rent bill. Only the player whose turn it is can act.
 
 A match needs at least two players with distinct IDs. Their order in the player list determines
 the seating order. Every player starts active on the same start cell with the starting cash
-specified by the fixed preset. All money amounts must be nonnegative safe integers.
+specified for the match. All money amounts must be nonnegative safe integers.
 
 Round one begins with the first player in the list. That player receives the first opportunity
 to roll the dice. Opening the match consumes no rolls.
+
+### Configurable classic games
+
+The `configurableClassicPreset` starts with 200 units per player on the harbor board.
+This board has a start cell and seven properties in three groups. The room may instead
+select the four-cell classic board. Both boards pay 5 extra units for landing on start.
+
+| Room setting                | Default        | Allowed values                                         |
+| --------------------------- | -------------- | ------------------------------------------------------ |
+| Minimum and maximum players | 2 and 6        | 2–6 each, with the minimum at or below the maximum     |
+| Starting cash per player    | 200            | 0–1,000                                                |
+| Board                       | `harbor`       | `harbor` or `classic`                                  |
+| Income per forward lap      | 10             | 0–100                                                  |
+| Purchase price and rent     | Printed values | 0–500 each per property                                |
+| Starting ownership          | `none`         | `none` or `random-per-player` with 1–3 properties each |
+
+With a random deal, each player gets one free property in seating order until everyone
+has the requested number. The deal leaves players on start with their full cash balance.
+No purchase or rent is due during setup. Normal rent rules apply from the first roll.
+Three players can receive two properties each on the harbor board, leaving one available
+to buy. A request for more properties than the board holds prevents the match from starting.
+
+## Time limits
+
+The fixed classic preset has no time limits. The configurable preset uses the following
+defaults. A room can disable all timers, disable individual timers or set each duration
+from 1 to 300,000 milliseconds.
+
+| Decision |    Default | When time runs out                                                   |
+| -------- | ---------: | -------------------------------------------------------------------- |
+| Roll     | 30 seconds | The player leaves the game without rolling.                          |
+| Purchase | 15 seconds | The player declines the purchase and keeps any bonus roll.           |
+| Payment  | 60 seconds | The player pays as much of the bill as possible and leaves the game. |
+
+Leaving the game releases the player's properties and cancels any bonus roll. The last
+active player wins. Otherwise the next eligible player takes the turn.
+
+An action must reach the engine before the deadline. Saving and restoring a match leaves
+the deadline unchanged. Each new decision gets its own full duration, including a bonus roll.
 
 ## Board
 

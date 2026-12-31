@@ -61,8 +61,8 @@ export function validateBoard(
   board: Board,
   groups: readonly GroupId[] = [],
   startRule?: CellRule
-): { startId: CellId } | { field: 'board' | 'groups' } {
-  if (!Array.isArray(board)) {
+): { startId: CellId; propertyIds: CellId[] } | { field: 'board' | 'groups' } {
+  if (!Array.isArray(board) || board.length === 0) {
     return { field: 'board' }
   }
   const cellIds = collectUniqueIds(board.map((cell) => cell?.id))
@@ -75,6 +75,7 @@ export function validateBoard(
   }
 
   let startId: CellId | undefined
+  const propertyIds: CellId[] = []
   const usedGroups = new Set<GroupId>()
   const automaticTransfers = new Map<CellId, CellId>()
   for (const cell of board) {
@@ -105,6 +106,7 @@ export function validateBoard(
           return { field: 'board' }
         }
         usedGroups.add(cell.groupId)
+        propertyIds.push(cell.id)
         break
       case 'transfer':
         if (
@@ -128,7 +130,7 @@ export function validateBoard(
   if (usedGroups.size !== groupIds.size) {
     return { field: 'groups' }
   }
-  return { startId }
+  return { startId, propertyIds }
 }
 
 export function copyCell(cell: Cell): Cell {

@@ -1,8 +1,16 @@
-import { copyCell, traceDirectMovement, traceMovement, validateBoard } from './board.js'
-import type { Board, CellId, GroupId, Movement, RollDirection, Route } from './board.js'
+import { copyCell, traceDirectMovement, traceMovement } from './board.js'
+import type { Board, CellId, Movement, RollDirection, Route } from './board.js'
 import type { CellRule } from './cells.js'
 import {
+  isValidTimers,
+  resolveConfig,
+  type GameConfig,
+  type Preset,
+  type RoomSettings,
+} from './config.js'
+import {
   credit,
+  dealProperties,
   getSettlement,
   isValidAmount,
   propertyLanding,
@@ -30,6 +38,7 @@ import {
 import type { DoubleContext, DoubleOutcome } from './turns.js'
 
 export type PlayerId = string
+export type TimeoutOutcome = 'eliminate' | 'decline'
 
 export type Mode = {
   readonly id: string
@@ -37,21 +46,10 @@ export type Mode = {
   readonly rollDirection?: RollDirection
   readonly onDouble?: (context: DoubleContext) => DoubleOutcome
   readonly onProperty?: (context: PropertyContext) => PropertyOutcome
+  readonly onTimeout?: (decision: Decision['type']) => TimeoutOutcome
   readonly canSurrender?: (decision: Decision['type']) => boolean
   readonly getWinner?: (activePlayerIds: readonly PlayerId[]) => PlayerId | null
   readonly cells?: { readonly start?: CellRule }
-}
-
-export type GameConfig = {
-  readonly board: Board
-  readonly groups?: readonly GroupId[]
-  readonly startingCash: number
-  readonly lapIncome?: number
-}
-
-export type Preset = {
-  readonly config: GameConfig
-  readonly editable: readonly []
 }
 
 export type Setup = {
@@ -59,6 +57,7 @@ export type Setup = {
   readonly playerIds: readonly PlayerId[]
   readonly seed: number
   readonly preset: Preset
+  readonly overrides?: RoomSettings
 }
 
 export type Player = {
@@ -88,7 +87,7 @@ export type DecisionData =
 export type Decision = DecisionData & {
   readonly id: string
   readonly actorId: PlayerId
-  readonly deadlineMs: null
+  readonly deadlineMs: number | null
 }
 
 type MatchPhase =
@@ -132,13 +131,15 @@ export type PlayerView = MatchData & {
   readonly legalActions: readonly Action[]
 }
 
-export type Input = {
-  readonly kind: 'player'
-  readonly actorId: PlayerId
-  readonly expectedRevision: number
-  readonly decisionId: string
-  readonly action: Action
-}
+export type Input =
+  | {
+      readonly kind: 'player'
+      readonly actorId: PlayerId
+      readonly expectedRevision: number
+      readonly decisionId: string
+      readonly action: Action
+    }
+  | { readonly kind: 'expire'; readonly decisionId: string; readonly deadlineMs: number }
 
 type CreditReason = 'lap-income' | 'start-landing-bonus'
 
@@ -168,7 +169,7 @@ export type GameEvent =
       readonly amount: number
     }
 
-type ConfigField = keyof Setup | keyof GameConfig | 'nowMs' | 'overrides'
+type ConfigField = keyof Setup | keyof GameConfig | keyof RoomSettings | 'nowMs'
 
 export type RuleError =
   | { readonly code: 'invalid-config'; readonly field: ConfigField }
@@ -177,6 +178,8 @@ export type RuleError =
   | { readonly code: 'finished' }
   | { readonly code: 'stale-revision' }
   | { readonly code: 'stale-decision' }
+  | { readonly code: 'not-due' }
+  | { readonly code: 'expired' }
   | { readonly code: 'wrong-actor' }
   | { readonly code: 'illegal-action' }
   | { readonly code: 'insufficient-funds' }
@@ -201,6 +204,7 @@ function isValidMode(mode: Mode): boolean {
     mode.version >= 0 &&
     (mode.onDouble === undefined || typeof mode.onDouble === 'function') &&
     (mode.onProperty === undefined || typeof mode.onProperty === 'function') &&
+    (mode.onTimeout === undefined || typeof mode.onTimeout === 'function') &&
     (mode.canSurrender === undefined || typeof mode.canSurrender === 'function') &&
     (mode.getWinner === undefined || typeof mode.getWinner === 'function') &&
     (startRule === undefined ||
@@ -208,6 +212,12 @@ function isValidMode(mode: Mode): boolean {
     (mode.rollDirection === undefined ||
       mode.rollDirection === 'forward' ||
       mode.rollDirection === 'backward')
+  )
+}
+
+function supportsTimers(mode: Mode, config: GameConfig): boolean {
+  return (
+    !!mode.onTimeout || !config.timers || Object.values(config.timers).every((ms) => ms === null)
   )
 }
 
@@ -222,66 +232,60 @@ export function createGame(mode: Mode, setup: Setup, nowMs: number): Result {
     return invalidConfig('matchId')
   }
 
-  const { matchId, playerIds, seed, preset } = setup
-  if (!collectUniqueIds(playerIds) || playerIds.length < 2) {
+  const { matchId, playerIds, seed, preset, overrides } = setup
+  if (!collectUniqueIds(playerIds)) {
     return invalidConfig('playerIds')
   }
   if (!isValidRandomState(seed)) {
     return invalidConfig('seed')
   }
-  if (!preset?.config || !Array.isArray(preset.editable) || preset.editable.length !== 0) {
-    return invalidConfig('preset')
+  const resolved = resolveConfig(preset, overrides, playerIds.length, mode.cells?.start)
+  if ('field' in resolved) {
+    return invalidConfig(resolved.field)
   }
-  if ('overrides' in setup) {
-    return invalidConfig('overrides')
+  const { config, startId, propertyIds } = resolved
+  if (!supportsTimers(mode, config)) {
+    return { ok: false, error: { code: 'wrong-mode' } }
   }
-
-  const { board, groups, startingCash, lapIncome, ...unsupported } = preset.config
-  if (Object.keys(unsupported).length > 0) {
-    return invalidConfig('preset')
-  }
-  if (!isValidAmount(startingCash)) {
-    return invalidConfig('startingCash')
-  }
-  if (lapIncome !== undefined && !isValidAmount(lapIncome)) {
-    return invalidConfig('lapIncome')
-  }
-  const validated = validateBoard(board, groups, mode.cells?.start)
-  if ('field' in validated) {
-    return invalidConfig(validated.field)
+  const { startingOwnership } = config
+  const count = startingOwnership?.kind === 'random-per-player' ? startingOwnership.count : 0
+  const deal = dealProperties(propertyIds, playerIds, count, seed)
+  if (!deal) {
+    return invalidConfig('startingOwnership')
   }
 
-  return openRoll({
-    matchId,
-    revision: 0,
-    modeId: mode.id,
-    modeVersion: mode.version,
-    config: {
-      board: board.map(copyCell),
-      ...(groups && { groups: [...groups] }),
-      startingCash,
-      ...(lapIncome !== undefined && { lapIncome }),
+  return openRoll(
+    {
+      matchId,
+      revision: 0,
+      modeId: mode.id,
+      modeVersion: mode.version,
+      config,
+      players: playerIds.map((id) => ({
+        id,
+        status: 'active',
+        skipNextTurn: false,
+        cash: config.startingCash,
+        position: startId,
+      })),
+      properties: deal.properties,
+      round: 1,
+      turn: { ownerId: playerIds[0], consecutiveDoubles: 0 },
+      decisionSequence: 0,
+      randomState: deal.randomState,
+      status: 'playing',
     },
-    players: playerIds.map((id) => ({
-      id,
-      status: 'active',
-      skipNextTurn: false,
-      cash: startingCash,
-      position: validated.startId,
-    })),
-    properties: Object.fromEntries(
-      board.filter((cell) => cell.type === 'property').map((cell) => [cell.id, { ownerId: null }])
-    ),
-    round: 1,
-    turn: { ownerId: playerIds[0], consecutiveDoubles: 0 },
-    decisionSequence: 0,
-    randomState: seed,
-    status: 'playing',
-  })
+    nowMs
+  )
 }
 
 function matchesMode(mode: Mode, state: GameState): boolean {
-  return isValidMode(mode) && mode.id === state.modeId && mode.version === state.modeVersion
+  return (
+    isValidMode(mode) &&
+    mode.id === state.modeId &&
+    mode.version === state.modeVersion &&
+    supportsTimers(mode, state.config)
+  )
 }
 
 type CheckedDecision = {
@@ -303,6 +307,19 @@ function isValidMove(move: Move): boolean {
     typeof move.bonusRoll === 'boolean' &&
     (!move.bonusRoll || (move.direction !== 'direct' && move.dice[0] === move.dice[1]))
   )
+}
+
+function isValidDeadline({ config, decision }: PlayingState): boolean {
+  const timers = config.timers ?? null
+  if (!isValidTimers(timers)) {
+    return false
+  }
+  const duration = timers?.[decision.type] ?? null
+  const { deadlineMs } = decision
+  if (duration === null) {
+    return deadlineMs === null
+  }
+  return deadlineMs !== null && Number.isSafeInteger(deadlineMs) && deadlineMs >= duration
 }
 
 function checkDecision(
@@ -333,6 +350,7 @@ function checkDecision(
     !Number.isSafeInteger(state.decisionSequence) ||
     state.decisionSequence < 1 ||
     decision.id !== decisionId(state.decisionSequence) ||
+    !isValidDeadline(state) ||
     (decision.type === 'roll') !== (move === null) ||
     (decision.type === 'payment') !== (bill !== null) ||
     (move !== null && !isValidMove(move)) ||
@@ -532,23 +550,67 @@ function applyMovement(
   return { ...player, cash, skipNextTurn, position: moves[moves.length - 1].to }
 }
 
+function resolveAction(
+  mode: Mode,
+  decision: Decision,
+  input: Input,
+  nowMs: number,
+  legalActions: readonly Action[]
+): Action['type'] | TimeoutOutcome | RuleError {
+  const { deadlineMs } = decision
+  if (input.kind === 'expire') {
+    if (deadlineMs === null || input.deadlineMs !== deadlineMs) {
+      return { code: 'stale-decision' }
+    }
+    if (nowMs < deadlineMs) {
+      return { code: 'not-due' }
+    }
+    const outcome = mode.onTimeout?.(decision.type)
+    if (outcome === 'eliminate' || (outcome === 'decline' && decision.type === 'purchase')) {
+      return outcome
+    }
+    return { code: 'wrong-mode' }
+  }
+
+  if (deadlineMs !== null && nowMs >= deadlineMs) {
+    return { code: 'expired' }
+  }
+  const { action } = input
+  if (!action || Object.keys(action).length !== 1 || !Object.hasOwn(action, 'type')) {
+    return { code: 'illegal-action' }
+  }
+  if (!legalActions.some((allowed) => allowed.type === action.type)) {
+    const unaffordable =
+      (decision.type === 'purchase' && action.type === 'buy') ||
+      (decision.type === 'payment' && action.type === 'pay')
+    return { code: unaffordable ? 'insufficient-funds' : 'illegal-action' }
+  }
+  return action.type
+}
+
 export function execute(mode: Mode, state: GameState, input: Input, nowMs: number): Result {
   if (!matchesMode(mode, state)) {
     return { ok: false, error: { code: 'wrong-mode' } }
   }
   if (state.status !== 'playing') {
-    return { ok: false, error: { code: 'finished' } }
+    return { ok: false, error: { code: input?.kind === 'expire' ? 'stale-decision' : 'finished' } }
   }
-  if (input?.kind !== 'player') {
+  if (input?.kind !== 'player' && input?.kind !== 'expire') {
     return { ok: false, error: { code: 'illegal-action' } }
   }
-  if (input.expectedRevision !== state.revision) {
+  if (
+    input.kind === 'expire' &&
+    (Object.keys(input).length !== 3 || !Object.hasOwn(input, 'deadlineMs'))
+  ) {
+    return { ok: false, error: { code: 'illegal-action' } }
+  }
+  if (input.kind === 'player' && input.expectedRevision !== state.revision) {
     return { ok: false, error: { code: 'stale-revision' } }
   }
   if (!state.decision || input.decisionId !== state.decision.id) {
     return { ok: false, error: { code: 'stale-decision' } }
   }
-  const { actorId, action } = input
+  const actorId = input.kind === 'player' ? input.actorId : state.decision.actorId
   const checked = checkDecision(mode, state, actorId)
   if (!checked.ok) {
     return checked
@@ -556,40 +618,40 @@ export function execute(mode: Mode, state: GameState, input: Input, nowMs: numbe
   if (!isValidTime(nowMs)) {
     return invalidConfig('nowMs')
   }
-  if (!action || Object.keys(action).length !== 1 || !Object.hasOwn(action, 'type')) {
-    return { ok: false, error: { code: 'illegal-action' } }
-  }
-
   const { seat, fromIndex, legalActions, settlement } = checked
-  if (!legalActions.some((allowed) => allowed.type === action.type)) {
-    const unaffordable =
-      (state.decision.type === 'purchase' && action.type === 'buy') ||
-      (state.decision.type === 'payment' && action.type === 'pay')
-    return { ok: false, error: { code: unaffordable ? 'insufficient-funds' : 'illegal-action' } }
+  const action = resolveAction(mode, state.decision, input, nowMs, legalActions)
+  if (typeof action !== 'string') {
+    return { ok: false, error: action }
   }
 
   const next = { ...structuredClone(state), revision: state.revision + 1 }
   const events: GameEvent[] = []
-  if (action.type === 'roll') {
-    return roll(mode, next, seat, fromIndex)
+  if (action === 'roll') {
+    return roll(mode, next, seat, fromIndex, nowMs)
   }
-  if (action.type === 'surrender') {
+  if (action === 'surrender' || action === 'eliminate') {
     const settled = settlement ? settleBill(next, seat, settlement, events) : next
-    return eliminatePlayer(mode, settled, seat, events)
+    return eliminatePlayer(mode, settled, seat, nowMs, events)
   }
-  if (action.type === 'pay' && settlement) {
-    return finishMove(settleBill(next, seat, settlement, events), seat, events)
+  if (action === 'pay' && settlement) {
+    return finishMove(settleBill(next, seat, settlement, events), seat, nowMs, events)
   }
-  if ((action.type === 'buy' || action.type === 'decline') && next.decision.type === 'purchase') {
-    const resolved = resolvePurchase(next, seat, next.decision, action.type, events)
+  if ((action === 'buy' || action === 'decline') && next.decision.type === 'purchase') {
+    const resolved = resolvePurchase(next, seat, next.decision, action, events)
     if (resolved) {
-      return finishMove(resolved, seat, events)
+      return finishMove(resolved, seat, nowMs, events)
     }
   }
   return { ok: false, error: { code: 'invalid-state' } }
 }
 
-function roll(mode: Mode, state: PlayingState, seat: number, fromIndex: number): Result {
+function roll(
+  mode: Mode,
+  state: PlayingState,
+  seat: number,
+  fromIndex: number,
+  nowMs: number
+): Result {
   const player = state.players[seat]
   const actorId = player.id
   const { board } = state.config
@@ -601,7 +663,7 @@ function roll(mode: Mode, state: PlayingState, seat: number, fromIndex: number):
   const events: GameEvent[] = [{ type: 'dice-rolled', playerId: actorId, dice }]
   const next = { ...state, randomState }
   if (outcome.kind === 'eliminate') {
-    return eliminatePlayer(mode, next, seat, events)
+    return eliminatePlayer(mode, next, seat, nowMs, events)
   }
 
   let route: Route | null
@@ -640,7 +702,7 @@ function roll(mode: Mode, state: PlayingState, seat: number, fromIndex: number):
     if (prompt.type === 'purchase') {
       const { propertyId, price } = prompt
       events.push({ type: 'purchase-offered', playerId: actorId, propertyId, price })
-      return openDecision(landed, prompt, events)
+      return openDecision(landed, prompt, nowMs, events)
     }
     if (prompt.type === 'payment') {
       const { bill } = prompt
@@ -652,16 +714,16 @@ function roll(mode: Mode, state: PlayingState, seat: number, fromIndex: number):
         return { ok: false, error: { code: 'wrong-mode' } }
       }
       events.push({ type: 'bill-opened', bill: { ...bill } })
-      return openDecision({ ...landed, bill }, { type: 'payment', billId: bill.id }, events)
+      return openDecision({ ...landed, bill }, { type: 'payment', billId: bill.id }, nowMs, events)
     }
   }
-  return finishMove(landed, seat, events)
+  return finishMove(landed, seat, nowMs, events)
 }
 
-function finishMove(state: PlayingState, seat: number, events: GameEvent[]): Result {
+function finishMove(state: PlayingState, seat: number, nowMs: number, events: GameEvent[]): Result {
   if (state.move?.bonusRoll && state.players[seat].status === 'active') {
     const turn = { ...state.turn, consecutiveDoubles: state.turn.consecutiveDoubles + 1 }
-    return openRoll({ ...state, turn }, events)
+    return openRoll({ ...state, turn }, nowMs, events)
   }
-  return nextTurn(state, seat, events)
+  return nextTurn(state, seat, nowMs, events)
 }
