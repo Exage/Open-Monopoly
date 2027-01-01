@@ -50,8 +50,8 @@ test('missing the first roll eliminates the inactive player without rolling the 
   })
 })
 
-test('a purchase timeout declines the offer and starts a fresh bonus roll after doubles', () => {
-  const state = open({ seed: 4, overrides: { boardId: 'classic' } })
+test('a purchase timeout goes straight to the bonus roll with auctions disabled', () => {
+  const state = open({ seed: 4, overrides: { boardId: 'classic', auctionStep: null } })
   const offer = play(state, 'roll', 2000)
   assert.equal(offer.decision.deadlineMs, 17_000)
   const result = execute(classicMode, offer, expiry(offer), 17_000)
@@ -70,7 +70,11 @@ test('a purchase timeout declines the offer and starts a fresh bonus roll after 
 test('a restored payment timeout settles a shortfall once before releasing titles', () => {
   const state = open({
     playerIds: ['A', 'B', 'C'],
-    overrides: { startingCash: 20, startingOwnership: { kind: 'random-per-player', count: 2 } },
+    overrides: {
+      startingCash: 20,
+      startingOwnership: { kind: 'random-per-player', count: 2 },
+      propertyRents: { marina: 100 },
+    },
   })
   const payment = play(state, 'roll', 2000)
   const restored = JSON.parse(JSON.stringify(payment))
@@ -80,15 +84,16 @@ test('a restored payment timeout settles a shortfall once before releasing title
   assert.equal(result.ok, true)
   assert.deepEqual(result, execute(classicMode, payment, input, 63_000))
   assert.deepEqual(result.events, [
+    { type: 'assets-liquidated', playerId: 'A', amount: 70 },
     {
       type: 'bill-paid',
       billId: payment.bill.id,
       propertyId: 'marina',
       debtorId: 'A',
       creditorId: 'B',
-      assessedAmount: 35,
-      paidAmount: 20,
-      creditedAmount: 20,
+      assessedAmount: 100,
+      paidAmount: 90,
+      creditedAmount: 90,
     },
     { type: 'property-released', propertyId: 'garden', playerId: 'A' },
     { type: 'property-released', propertyId: 'arcade', playerId: 'A' },
@@ -105,12 +110,17 @@ test('a restored payment timeout settles a shortfall once before releasing title
   })
   assert.deepEqual(
     next.players.map((player) => player.cash),
-    [0, 40, 20]
+    [0, 110, 20]
   )
 })
 
 test('a room can disable only purchase deadlines and set different roll and payment durations', () => {
-  const timers = { roll: 5000, purchase: null, payment: 8000 }
+  const timers = {
+    ...configurableClassicPreset.config.timers,
+    roll: 5000,
+    purchase: null,
+    payment: 8000,
+  }
   const state = open({ overrides: { boardId: 'classic', timers } })
   assert.equal(state.decision.deadlineMs, 6000)
   const offer = play(state, 'roll', 2000)

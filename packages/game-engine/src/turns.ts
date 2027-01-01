@@ -1,4 +1,6 @@
 import type { CellId } from './board.js'
+import { settleBill } from './economy.js'
+import { expireMortgages, getLiquidation } from './properties.js'
 import type {
   DecisionData,
   GameEvent,
@@ -44,7 +46,8 @@ export function openDecision(
   state: Omit<PlayingState, 'decision'>,
   data: DecisionData,
   nowMs: number,
-  events: GameEvent[]
+  events: GameEvent[],
+  actorId = state.turn.ownerId
 ): Result {
   const decisionSequence = state.decisionSequence + 1
   if (!Number.isSafeInteger(decisionSequence)) {
@@ -63,7 +66,7 @@ export function openDecision(
       decision: {
         ...data,
         id: decisionId(decisionSequence),
-        actorId: state.turn.ownerId,
+        actorId,
         deadlineMs,
       },
     },
@@ -118,6 +121,20 @@ export function eliminatePlayer(
   nowMs: number,
   events: GameEvent[]
 ): Result {
+  const debtor = state.players[seat]
+  const liquidation = getLiquidation(state, seat, state.bill)
+  if (!liquidation) {
+    return { ok: false, error: { code: 'invalid-state' } }
+  }
+  const { amount, cash, settlement } = liquidation
+  if (amount > 0) {
+    events.push({ type: 'assets-liquidated', playerId: debtor.id, amount })
+  }
+  if (settlement) {
+    state = settleBill(state, seat, settlement, events)
+  } else if (amount > 0) {
+    state = { ...state, players: state.players.with(seat, { ...debtor, cash }) }
+  }
   const player = state.players[seat]
   const properties = { ...state.properties }
   for (const [propertyId, property] of Object.entries(properties)) {
@@ -169,6 +186,7 @@ export function nextTurn(
 ): Result {
   const players = [...state.players]
   let round = state.round
+  let properties = state.properties
   // One pass consumes all pending skips. A second can reach the first active seat again.
   for (let offset = 1; offset <= players.length * 2; offset++) {
     const index = (seat + offset) % players.length
@@ -177,6 +195,7 @@ export function nextTurn(
       if (!Number.isSafeInteger(round)) {
         return { ok: false, error: { code: 'invalid-state' } }
       }
+      properties = expireMortgages(properties, round, events)
     }
     const player = players[index]
     if (player.status === 'eliminated') {
@@ -188,7 +207,23 @@ export function nextTurn(
       continue
     }
     const turn = { ownerId: player.id, consecutiveDoubles: 0 }
-    return openRoll({ ...state, players, round, turn }, nowMs, events)
+    return openRoll({ ...state, players, properties, round, turn }, nowMs, events)
   }
   return { ok: false, error: { code: 'invalid-state' } }
+}
+
+export function finishMove(
+  state: PlayingState,
+  seat: number,
+  nowMs: number,
+  events: GameEvent[]
+): Result {
+  if (state.move?.bonusRoll && state.players[seat].status === 'active') {
+    const turn = {
+      ownerId: state.turn.ownerId,
+      consecutiveDoubles: state.turn.consecutiveDoubles + 1,
+    }
+    return openRoll({ ...state, turn }, nowMs, events)
+  }
+  return nextTurn(state, seat, nowMs, events)
 }

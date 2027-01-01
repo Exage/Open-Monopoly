@@ -28,7 +28,9 @@ test('timers require a duration or null for each decision and respect room bound
     [],
     {},
     { roll: 100 },
-    { ...timers, bid: 50 },
+    { ...timers, unknown: 50 },
+    { ...timers, bid: 0 },
+    { ...timers, trade: undefined },
     ...[0, -1, 0.1, NaN, Infinity, Number.MAX_SAFE_INTEGER + 1, '100', undefined].map(
       (payment) => ({ ...timers, payment })
     ),
@@ -40,6 +42,10 @@ test('timers require a duration or null for each decision and respect room bound
   for (const roll of [9, 501]) {
     const overrides = { timers: { ...timers, roll } }
     assert.deepEqual(createGame(rules, { ...match, overrides }, 0), invalid)
+    for (const key of ['bid', 'trade']) {
+      const custom = { timers: { ...timers, [key]: roll } }
+      assert.deepEqual(createGame(rules, { ...match, overrides: custom }, 0), invalid)
+    }
   }
   assert.deepEqual(createGame(rules, { ...setup, overrides: { timers } }, 0), {
     ok: false,

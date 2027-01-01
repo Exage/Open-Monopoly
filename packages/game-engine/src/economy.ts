@@ -1,8 +1,21 @@
-import type { Cell, CellId } from './board.js'
-import type { DecisionData, GameEvent, Mode, PlayerId, PlayingState, RuleError } from './game.js'
+import { isProperty, type Cell, type CellId } from './board.js'
+import type { Mortgage } from './config.js'
+import type {
+  DecisionData,
+  GameEvent,
+  GameState,
+  Mode,
+  PlayerId,
+  PlayingState,
+  RuleError,
+} from './game.js'
 import { randomInt } from './random.js'
 
-type Property = { readonly ownerId: PlayerId | null }
+export type Property = {
+  readonly ownerId: PlayerId | null
+  readonly level?: number
+  readonly mortgageExpiryRound?: number
+}
 export type Properties = Readonly<Record<CellId, Property>>
 
 export type PropertyContext = {
@@ -17,12 +30,12 @@ export type PropertyOutcome = 'finish' | 'purchase' | 'rent'
 
 export type Bill = {
   readonly id: string
-  readonly reason: 'rent'
-  readonly propertyId: CellId
   readonly debtorId: PlayerId
-  readonly creditorId: PlayerId
   readonly assessedAmount: number
-}
+} & (
+  | { readonly reason: 'rent'; readonly propertyId: CellId; readonly creditorId: PlayerId }
+  | { readonly reason: 'cell'; readonly cellId: CellId; readonly creditorId: null }
+)
 
 type Purchase = Extract<DecisionData, { type: 'purchase' }>
 
@@ -38,16 +51,20 @@ export type EconomyEvent =
   | ({ readonly type: 'purchase-declined' } & PurchaseEvent)
   | { readonly type: 'property-released'; readonly propertyId: CellId; readonly playerId: PlayerId }
   | { readonly type: 'bill-opened'; readonly bill: Bill }
-  | {
+  | ({
       readonly type: 'bill-paid'
       readonly billId: string
-      readonly propertyId: CellId
       readonly debtorId: PlayerId
-      readonly creditorId: PlayerId
       readonly assessedAmount: number
       readonly paidAmount: number
-      readonly creditedAmount: number
-    }
+    } & (
+      | {
+          readonly propertyId: CellId
+          readonly creditorId: PlayerId
+          readonly creditedAmount: number
+        }
+      | { readonly cellId: CellId; readonly creditorId: null; readonly creditedAmount: 0 }
+    ))
 
 export function isValidAmount(amount: number): boolean {
   return Number.isSafeInteger(amount) && amount >= 0
@@ -61,8 +78,17 @@ export function credit(cash: number, amount: number): number | null {
   return isValidAmount(balance) ? balance : null
 }
 
-function debit(cash: number, amount: number): number | null {
+export function debit(cash: number, amount: number): number | null {
   return isValidAmount(cash) && isValidAmount(amount) && cash >= amount ? cash - amount : null
+}
+
+// Only the intermediate product may exceed the safe integer range. Snapshots contain numbers.
+export function proceeds(price: number, percent: number): number {
+  return Number((BigInt(price) * BigInt(percent)) / 100n)
+}
+
+export function redemptionCost(price: number, mortgage: Mortgage): number {
+  return Number((BigInt(price) * BigInt(mortgage.redemptionPercent) + 99n) / 100n)
 }
 
 function assignProperty(
@@ -108,16 +134,60 @@ export function dealProperties(
   return { properties, randomState }
 }
 
+export function propertyRent(
+  mode: Mode,
+  state: GameState,
+  cell: Extract<Cell, { type: 'property' }>
+): number | null {
+  const { rent } = cell
+  const title = state.properties[cell.id]
+  if (title?.mortgageExpiryRound !== undefined) {
+    return 0
+  }
+  if (typeof rent === 'number') {
+    return rent
+  }
+  if (rent.kind === 'roll') {
+    const dice = state.move?.dice
+    return dice ? (dice[0] + dice[1]) * rent.multiplier : null
+  }
+  if (!title?.ownerId) {
+    return rent.amounts[0]
+  }
+  let owned = 0
+  let size = 0
+  for (const member of state.config.board) {
+    if (!isProperty(member) || member.groupId !== cell.groupId) {
+      continue
+    }
+    size++
+    const other = state.properties[member.id]
+    if (
+      other?.ownerId === title.ownerId &&
+      (mode.countMortgagedForRent || other.mortgageExpiryRound === undefined)
+    ) {
+      owned++
+    }
+  }
+  if (rent.kind === 'ownership-count') {
+    return rent.amounts[owned - 1]
+  }
+  const level = title.level ?? 0
+  return level === 0 && owned === size ? rent.fullSetRent : rent.amounts[level]
+}
+
 export function propertyLanding(
   mode: Mode,
   state: PlayingState,
   cell: Extract<Cell, { type: 'property' }>
 ): Purchase | { type: 'payment'; bill: Bill } | { type: 'finish' } | RuleError {
-  const { id: propertyId, price, rent } = cell
+  const { id: propertyId, price } = cell
+  const rent = propertyRent(mode, state, cell)
   const actorId = state.turn.ownerId
   const ownerId = state.properties[propertyId]?.ownerId
   if (
     !isValidAmount(price) ||
+    rent === null ||
     !isValidAmount(rent) ||
     (ownerId !== null && !state.players.some((p) => p.id === ownerId && p.status === 'active'))
   ) {
@@ -175,38 +245,63 @@ export function resolvePurchase(
 
 export type Settlement = {
   bill: Bill
-  creditorSeat: number
+  creditor: { seat: number; cash: number } | null
   paidAmount: number
-  creditedAmount: number
   debtorCash: number
-  creditorCash: number
 }
 
 // Use the original assessment even if the current tariff differs. Only an exit can pay less.
-export function getSettlement(state: PlayingState, seat: number, bill: Bill): Settlement | null {
+export function getSettlement(
+  state: PlayingState,
+  seat: number,
+  bill: Bill,
+  availableCash = state.players[seat].cash
+): Settlement | null {
   const debtor = state.players[seat]
-  const creditorSeat = state.players.findIndex((player) => player.id === bill.creditorId)
-  const creditor = state.players[creditorSeat]
   if (
-    bill.reason !== 'rent' ||
     bill.debtorId !== debtor.id ||
-    bill.propertyId !== debtor.position ||
-    state.properties[bill.propertyId]?.ownerId !== bill.creditorId ||
-    creditor?.status !== 'active' ||
-    creditorSeat === seat ||
     !isValidAmount(bill.assessedAmount) ||
     bill.assessedAmount === 0
   ) {
     return null
   }
-  const paidAmount = Math.min(debtor.cash, bill.assessedAmount)
-  const creditedAmount = paidAmount
-  const debtorCash = debit(debtor.cash, paidAmount)
-  const creditorCash = credit(creditor.cash, creditedAmount)
-  if (debtorCash === null || creditorCash === null) {
+  const paidAmount = Math.min(availableCash, bill.assessedAmount)
+  const debtorCash = debit(availableCash, paidAmount)
+  if (debtorCash === null) {
     return null
   }
-  return { bill, creditorSeat, paidAmount, creditedAmount, debtorCash, creditorCash }
+  if (bill.reason === 'cell') {
+    const origin = state.config.board.find((cell) => cell.id === bill.cellId)
+    if (
+      bill.creditorId !== null ||
+      bill.cellId !== debtor.position ||
+      'propertyId' in bill ||
+      !origin ||
+      origin.type === 'property' ||
+      origin.type === 'transfer' ||
+      origin.type === 'empty'
+    ) {
+      return null
+    }
+    return { bill, paidAmount, debtorCash, creditor: null }
+  }
+  const creditorSeat = state.players.findIndex((player) => player.id === bill.creditorId)
+  const creditor = state.players[creditorSeat]
+  if (
+    bill.reason !== 'rent' ||
+    'cellId' in bill ||
+    bill.propertyId !== debtor.position ||
+    state.properties[bill.propertyId]?.ownerId !== bill.creditorId ||
+    creditor?.status !== 'active' ||
+    creditorSeat === seat
+  ) {
+    return null
+  }
+  const cash = credit(creditor.cash, paidAmount)
+  if (cash === null) {
+    return null
+  }
+  return { bill, paidAmount, debtorCash, creditor: { seat: creditorSeat, cash } }
 }
 
 export function settleBill(
@@ -215,19 +310,21 @@ export function settleBill(
   settlement: Settlement,
   events: GameEvent[]
 ): PlayingState {
-  const { bill, creditorSeat, paidAmount, creditedAmount, debtorCash, creditorCash } = settlement
+  const { bill, creditor, paidAmount, debtorCash } = settlement
   const players = [...state.players]
   players[seat] = { ...players[seat], cash: debtorCash }
-  players[creditorSeat] = { ...players[creditorSeat], cash: creditorCash }
+  if (creditor) {
+    players[creditor.seat] = { ...players[creditor.seat], cash: creditor.cash }
+  }
   events.push({
     type: 'bill-paid',
     billId: bill.id,
-    propertyId: bill.propertyId,
     debtorId: bill.debtorId,
-    creditorId: bill.creditorId,
     assessedAmount: bill.assessedAmount,
     paidAmount,
-    creditedAmount,
+    ...(bill.reason === 'cell'
+      ? { cellId: bill.cellId, creditorId: null, creditedAmount: 0 as const }
+      : { propertyId: bill.propertyId, creditorId: bill.creditorId, creditedAmount: paidAmount }),
   })
   return { ...state, players, bill: null }
 }

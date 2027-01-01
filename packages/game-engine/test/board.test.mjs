@@ -86,7 +86,9 @@ test('a mode receives only the final landing, after all five forward laps', () =
   assert.deepEqual(calls, [])
   const rolled = execute(rules, state, input, 2000)
   assert.equal(rolled.ok, true)
-  assert.deepEqual(calls, [{ actorId: 'A', cellId: 'home', round: 1, config: { rate: 3 } }])
+  assert.deepEqual(calls, [
+    { actorId: 'A', cellId: 'home', round: 1, config: { rate: 3 }, data: null },
+  ])
   assert.notEqual(calls[0].config, state.config.board[0].config)
   assert.equal(rolled.state.players[0].cash, 141)
   assert.deepEqual(
@@ -102,6 +104,48 @@ test('cell config requires a matching rule and must pass its validator', () => {
       ok: false,
       error: { code: 'invalid-config', field: 'board' },
     })
+  }
+})
+
+test('a custom type uses its own rule and copies nested JSON into the board and view', () => {
+  const rule = {
+    validate: (config) => config === null || config.rates?.[0] === 3,
+    onLand: assert.fail,
+  }
+  const rules = { ...mode, cells: { savings: rule } }
+  const cell = { id: 'one', type: 'savings', config: { rates: [3] } }
+  const board = [start, cell, { ...cell, id: 'two', config: null }]
+  const opened = openBoard(board, {}, rules)
+  assert.equal(opened.ok, true)
+  cell.config.rates[0] = 9
+  const { state } = opened
+  const view = getPlayerView(rules, state, null)
+  assert.deepEqual(view.board[1].config, { rates: [3] })
+  assert.equal(view.board[2].config, null)
+  view.board[1].config.rates[0] = 0
+  assert.deepEqual(state.config.board[1].config, { rates: [3] })
+})
+
+test('custom rules cannot be inherited or mix in built-in fields', () => {
+  const rules = { ...mode, cells: { savings: { validate: () => true, onLand: assert.fail } } }
+  const cell = { id: 'bank', type: 'savings' }
+  for (const invalid of [
+    { ...cell, type: 'constructor' },
+    { ...cell, type: 'toString' },
+    { ...cell, type: 'missing' },
+    { ...cell, price: 20 },
+    { ...cell, targetId: 'home' },
+    { ...cell, type: 'empty', config: null },
+    { ...property, config: {} },
+    { ...transfer, targetId: 'home', config: {} },
+  ]) {
+    assert.deepEqual(
+      openBoard([start, invalid], invalid.type === 'property' ? { groups: ['blue'] } : {}, rules),
+      {
+        ok: false,
+        error: { code: 'invalid-config', field: 'board' },
+      }
+    )
   }
 })
 

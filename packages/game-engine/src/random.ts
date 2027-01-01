@@ -1,4 +1,4 @@
-const UINT32_RANGE = 2 ** 32
+export const UINT32_RANGE = 2 ** 32
 
 export function isValidRandomState(value: number): boolean {
   return Number.isInteger(value) && value >= 0 && value < UINT32_RANGE

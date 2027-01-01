@@ -78,7 +78,7 @@ test('the selected board uses the room values for lap income, purchase and rent'
     [95, 115]
   )
   assert.equal(classicPreset.config.board[2].price, 60)
-  assert.equal(classicPreset.config.board[2].rent, 15)
+  assert.equal(classicPreset.config.board[2].rent.fullSetRent, 15)
 })
 
 test('a free starting title earns its printed rent on the first visit', () => {
@@ -117,6 +117,10 @@ test('the configurable preset enforces room limits and the selected board invent
     { lapIncome: 101 },
     { propertyPrices: { park: 501 } },
     { propertyRents: { park: 501 } },
+    { auctionStep: 0 },
+    { auctionStep: 101 },
+    { tradeLimit: -1 },
+    { tradeLimit: 6 },
     { boardId: 'classic', propertyPrices: { marina: 20 } },
     { boardId: 'classic', startingOwnership: { kind: 'random-per-player', count: 1 } },
     { startingOwnership: { kind: 'random-per-player', count: 4 } },

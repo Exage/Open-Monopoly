@@ -35,11 +35,11 @@ function firstRoll(mode, settings) {
   return rolled
 }
 
-test('only A can roll and decline the first purchase before passing the turn to B', () => {
+test('only A can roll and decline the purchase, then B withdraws and takes the turn', () => {
   const opened = createGame(classicMode, setup, 1000)
   assert.equal(opened.ok, true)
   assert.equal(opened.state.modeId, 'classic')
-  assert.equal(opened.state.modeVersion, 5)
+  assert.equal(opened.state.modeVersion, 8)
   const view = getPlayerView(classicMode, opened.state, 'A')
   assert.deepEqual(view.legalActions, rollActions)
   assert.deepEqual(getPlayerView(classicMode, opened.state, 'B').legalActions, [])
@@ -80,10 +80,23 @@ test('only A can roll and decline the first purchase before passing the turn to 
   assert.equal(declined.ok, true)
   assert.deepEqual(
     declined.events.map((event) => event.type),
-    ['purchase-declined', 'turn-started']
+    ['purchase-declined', 'auction-started']
   )
-  const next = getPlayerView(classicMode, declined.state, 'B')
-  assert.equal(next.revision, offer.revision + 1)
+  const bid = getPlayerView(classicMode, declined.state, 'B')
+  assert.equal(bid.revision, offer.revision + 1)
+  assert.equal(bid.decision.type, 'bid')
+  assert.equal(bid.decision.actorId, 'B')
+  assert.equal(bid.decision.price, 60)
+  assert.equal(bid.turn.ownerId, 'A')
+  const withdrawn = execute(classicMode, declined.state, playerInput(bid, 'withdraw'), 4000)
+  assert.equal(withdrawn.ok, true)
+  assert.deepEqual(withdrawn.events, [
+    { type: 'bid-withdrawn', playerId: 'B', propertyId: 'park' },
+    { type: 'auction-unsold', propertyId: 'park' },
+    { type: 'turn-started', playerId: 'B', round: 1 },
+  ])
+  const next = getPlayerView(classicMode, withdrawn.state, 'B')
+  assert.equal(next.revision, bid.revision + 1)
   assert.equal(next.properties.park.ownerId, null)
   assert.deepEqual(next.players, [
     { id: 'A', status: 'active', cash: 110, position: 'park', skipNextTurn: false },
@@ -92,7 +105,7 @@ test('only A can roll and decline the first purchase before passing the turn to 
   assert.equal(next.turn.ownerId, 'B')
   assert.equal(next.decision.actorId, 'B')
   assert.deepEqual(next.legalActions, rollActions)
-  assert.deepEqual(getPlayerView(classicMode, declined.state, 'A').legalActions, [])
+  assert.deepEqual(getPlayerView(classicMode, withdrawn.state, 'A').legalActions, [])
 })
 
 function assertRejected(state, input, code) {
@@ -363,9 +376,9 @@ test('classic start rewards must be nonnegative safe integers', () => {
   }
 })
 
-test('classic version 5 refuses a version 4 snapshot', () => {
+test('classic version 8 refuses a version 7 snapshot', () => {
   const { state } = createGame(classicMode, setup, 1000)
-  const previous = { ...state, modeVersion: 4 }
+  const previous = { ...state, modeVersion: 7 }
   const input = playerInput(getPlayerView(classicMode, state, 'A'))
   assert.throws(() => getPlayerView(classicMode, previous, 'A'), /wrong-mode/)
   assert.deepEqual(execute(classicMode, previous, input, 2000), {

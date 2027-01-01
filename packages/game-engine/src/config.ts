@@ -1,10 +1,24 @@
-import { copyCell, validateBoard, type Board, type CellId, type GroupId } from './board.js'
-import type { CellRule } from './cells.js'
-import { isValidAmount } from './economy.js'
-import type { DecisionData } from './game.js'
+import {
+  copyCell,
+  isProperty,
+  validateBoard,
+  type Board,
+  type Cell,
+  type CellId,
+  type GroupId,
+} from './board.js'
+import type { CellRules } from './cells.js'
+import { isValidAmount, redemptionCost } from './economy.js'
+import type { OwnerDecision } from './game.js'
 import { isValidId } from './ids.js'
 
-export type DecisionTimers = Readonly<Record<DecisionData['type'], number | null>>
+export type DecisionTimers = Readonly<
+  Record<OwnerDecision['type'], number | null> & {
+    bid?: number | null
+    trade?: number | null
+    'cell-choice'?: number | null
+  }
+>
 
 export type StartingOwnership =
   { readonly kind: 'none' } | { readonly kind: 'random-per-player'; readonly count: number }
@@ -21,9 +35,21 @@ type MatchSettings = {
   readonly lapIncome?: number
   readonly startingOwnership?: StartingOwnership
   readonly timers?: DecisionTimers | null
+  readonly auctionStep?: number | null
+  readonly tradeLimit?: number
 }
 
-export type GameConfig = BoardConfig & MatchSettings
+export type Mortgage = {
+  readonly advancePercent: number
+  readonly redemptionPercent: number
+  readonly durationRounds: number
+}
+
+export type GameConfig = BoardConfig &
+  MatchSettings & {
+    readonly mortgage?: Mortgage
+    readonly saleRefundPercent?: number
+  }
 
 type Amounts = Readonly<Record<CellId, number>>
 
@@ -43,6 +69,8 @@ type EditableSetting =
         | 'propertyPrices'
         | 'propertyRents'
         | 'timers'
+        | 'auctionStep'
+        | 'tradeLimit'
       readonly min: number
       readonly max: number
     }
@@ -83,11 +111,13 @@ function isValidSetting(rule: EditableSetting): boolean {
     case 'propertyPrices':
     case 'propertyRents':
     case 'timers':
+    case 'auctionStep':
+    case 'tradeLimit':
       return (
         isValidAmount(rule.min) &&
         isValidAmount(rule.max) &&
         rule.min <= rule.max &&
-        (rule.key !== 'timers' || rule.min > 0) &&
+        ((rule.key !== 'timers' && rule.key !== 'auctionStep') || rule.min > 0) &&
         ((rule.key !== 'minPlayers' && rule.key !== 'maxPlayers') || rule.min >= 2)
       )
     default:
@@ -107,6 +137,15 @@ export function isValidTimers(
     return false
   }
   const durations = [timers.roll, timers.purchase, timers.payment]
+  for (const key of ['bid', 'trade', 'cell-choice'] as const) {
+    if (Object.hasOwn(timers, key)) {
+      const duration = timers[key]
+      if (duration === undefined) {
+        return false
+      }
+      durations.push(duration)
+    }
+  }
   return (
     Object.keys(timers).length === durations.length &&
     durations.every((ms) => ms === null || (Number.isSafeInteger(ms) && ms >= min && ms <= max))
@@ -126,6 +165,36 @@ function isValidOwnership(value: StartingOwnership | undefined): value is Starti
     Number.isSafeInteger(value.count) &&
     value.count > 0
   )
+}
+
+function isValidMortgage(mortgage: Mortgage): boolean {
+  return (
+    isRecord(mortgage) &&
+    Object.keys(mortgage).length === 3 &&
+    Number.isSafeInteger(mortgage.advancePercent) &&
+    mortgage.advancePercent >= 1 &&
+    mortgage.advancePercent <= 100 &&
+    Number.isSafeInteger(mortgage.redemptionPercent) &&
+    mortgage.redemptionPercent >= mortgage.advancePercent &&
+    Number.isSafeInteger(mortgage.durationRounds) &&
+    mortgage.durationRounds > 0
+  )
+}
+
+export function propertySettingsError({
+  mortgage,
+  saleRefundPercent,
+}: GameConfig): ConfigError | null {
+  if (mortgage !== undefined && !isValidMortgage(mortgage)) {
+    return { field: 'mortgage' }
+  }
+  if (
+    saleRefundPercent !== undefined &&
+    (!isValidAmount(saleRefundPercent) || saleRefundPercent > 100)
+  ) {
+    return { field: 'saleRefundPercent' }
+  }
+  return null
 }
 
 function applyOverrides(
@@ -200,8 +269,12 @@ function applyOverrides(
         break
       }
       default: {
+        if (rule.key === 'auctionStep' && settings.auctionStep === null) {
+          config.auctionStep = null
+          break
+        }
         const value = settings[rule.key]
-        if (value === undefined || !isValidAmount(value) || value < rule.min || value > rule.max) {
+        if (value == null || !isValidAmount(value) || value < rule.min || value > rule.max) {
           return { field: rule.key }
         }
         config[rule.key] = value
@@ -216,7 +289,7 @@ export function resolveConfig(
   preset: Preset,
   overrides: RoomSettings | undefined,
   playerCount: number,
-  startRule?: CellRule
+  cells?: CellRules
 ): { config: GameConfig; startId: CellId; propertyIds: CellId[] } | ConfigError {
   const resolved = applyOverrides(preset, overrides)
   if ('field' in resolved) {
@@ -232,6 +305,10 @@ export function resolveConfig(
     lapIncome,
     startingOwnership,
     timers,
+    auctionStep,
+    tradeLimit,
+    mortgage,
+    saleRefundPercent,
     ...unsupported
   } = config
   if (Object.keys(unsupported).length > 0) {
@@ -255,7 +332,17 @@ export function resolveConfig(
   if (timers !== undefined && !isValidTimers(timers)) {
     return { field: 'timers' }
   }
-  const validated = validateBoard(board, groups, startRule)
+  if (auctionStep != null && (!Number.isSafeInteger(auctionStep) || auctionStep < 1)) {
+    return { field: 'auctionStep' }
+  }
+  if (tradeLimit !== undefined && !isValidAmount(tradeLimit)) {
+    return { field: 'tradeLimit' }
+  }
+  const error = propertySettingsError(config)
+  if (error) {
+    return error
+  }
+  const validated = validateBoard(board, groups, cells)
   if ('field' in validated) {
     return validated
   }
@@ -270,17 +357,34 @@ export function resolveConfig(
   }
 
   // Apply prices by ID only after the board is known, regardless of override order.
-  const cells = board.map((source) => {
+  const resolvedBoard: Cell[] = []
+  for (const source of board) {
     const cell = copyCell(source)
-    if (cell.type !== 'property') {
-      return cell
+    if (!isProperty(cell)) {
+      resolvedBoard.push(cell)
+      continue
     }
     const price = prices.get(cell.id) ?? cell.price
-    const rent = rents.get(cell.id) ?? cell.rent
+    if (mortgage && !isValidAmount(redemptionCost(price, mortgage))) {
+      return { field: 'mortgage' }
+    }
+    const override = rents.get(cell.id)
+    let rent = cell.rent
+    if (typeof rent !== 'number' && rent.kind === 'level') {
+      if (saleRefundPercent === undefined) {
+        return { field: 'saleRefundPercent' }
+      }
+      // A room sets the unimproved rent without removing the property's build options.
+      if (override !== undefined) {
+        rent = { ...rent, amounts: rent.amounts.with(0, override), fullSetRent: override }
+      }
+    } else if (override !== undefined) {
+      rent = override
+    }
     prices.delete(cell.id)
     rents.delete(cell.id)
-    return { ...cell, price, rent }
-  })
+    resolvedBoard.push({ ...cell, price, rent })
+  }
   if (prices.size || rents.size) {
     return { field: prices.size ? 'propertyPrices' : 'propertyRents' }
   }
@@ -288,7 +392,7 @@ export function resolveConfig(
     startId,
     propertyIds,
     config: {
-      board: cells,
+      board: resolvedBoard,
       startingCash,
       ...(groups && { groups: [...groups] }),
       ...(config.minPlayers !== undefined && { minPlayers }),
@@ -296,6 +400,10 @@ export function resolveConfig(
       ...(lapIncome !== undefined && { lapIncome }),
       ...(startingOwnership && { startingOwnership: { ...startingOwnership } }),
       ...(timers !== undefined && { timers: timers && { ...timers } }),
+      ...(auctionStep !== undefined && { auctionStep }),
+      ...(tradeLimit !== undefined && { tradeLimit }),
+      ...(mortgage && { mortgage: { ...mortgage } }),
+      ...(saleRefundPercent !== undefined && { saleRefundPercent }),
     },
   }
 }
